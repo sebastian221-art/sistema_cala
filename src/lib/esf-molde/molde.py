@@ -1883,9 +1883,23 @@ def aprender(esf_path, balance_path, molde_out, reglas_path=None):
                         # caja o bancos): manda la cuenta de la mayoría; los demás se re-vinculan por NIT abajo
                         por6 = Counter(str(celdas[r]['regla']['codigos'][0])[:6] for r in terc)
                         top6, n6 = por6.most_common(1)[0]
+                        seguros6 = [r for r in terc if str(celdas[r]['regla']['codigos'][0])[:6] == top6
+                                    and celdas[r]['regla'].get('score', 0) >= 0.9]
                         if n6 >= 3 and n6 >= 0.6 * len(terc):
                             cuenta_padre = top6
-                    if es_numero(total_val):
+                        elif n6 >= 2 and n6 >= 0.6 * len(terc) and len(seguros6) == n6:
+                            # pocos clientes con saldo, pero con el nombre exacto del tercero (el que cruzó con
+                            # caja es coincidencia y se re-vincula por NIT abajo)
+                            cuenta_padre = top6
+                        else:
+                            # 'Costos y gastos por pagar' con terceros en 230505 y 233595: el bloque abarca
+                            # las subcuentas (mismo grupo de 2 dígitos) que reúnen casi todos los renglones
+                            g2 = Counter(k[:2] for k in por6.elements()).most_common(1)[0][0]
+                            grupos = sorted(k for k in por6 if k[:2] == g2)
+                            n_g = sum(por6[k] for k in grupos)
+                            if 2 <= len(grupos) <= 4 and n_g >= 5 and n_g >= 0.8 * len(terc):
+                                cuenta_padre = grupos
+                    if es_numero(total_val) and not isinstance(cuenta_padre, list):
                         for cand in bal.buscar_valor(total_val):
                             if cuenta_padre is None or cand['codigo'].startswith(cuenta_padre[:4]):
                                 cuenta_padre = cand['codigo']
@@ -2235,7 +2249,26 @@ def aprender(esf_path, balance_path, molde_out, reglas_path=None):
                                 break
                         if hecho:
                             break
+            # zona del renglón en hojas de balance general con activo, pasivo y patrimonio juntos
+            # ('Anticipos y avances' bajo ACTIVO es 1330, no 2805 'anticipos recibidos')
+            zona_ = {}
+            if not es_eri:
+                z_ = None
+                for rr in range(1, max_fila + 1):
+                    et_ = norm(etiqueta_valor(vals, ws, rr, col) or '').strip()
+                    if re.fullmatch(r'activos?( corrientes?| no corrientes?)?', et_):
+                        z_ = '1'
+                    elif re.fullmatch(r'pasivos?( corrientes?| no corrientes?)?', et_):
+                        z_ = '2'
+                    elif re.fullmatch(r'patrimonio( liquido)?', et_):
+                        z_ = '3'
+                    if z_:
+                        zona_[rr] = z_
+                if len(set(zona_.values())) < 2:
+                    zona_ = {}
+
             def _prefijo_seccion(fila):
+                zf_ = zona_.get(fila)
                 pd_ = padre.get(fila)
                 visto = set()
                 while pd_ and pd_ not in visto and len(visto) < 1:
@@ -2246,13 +2279,14 @@ def aprender(esf_path, balance_path, molde_out, reglas_path=None):
                         if c_ and c_['tipo'] == 'BALANCE':
                             rg_ = c_['regla']
                             for cc in ([rg_['codigo']] if 'codigo' in rg_ else rg_.get('codigos', [])):
-                                if len(cc) >= 4 and cc[:1] in clases_h:
+                                if len(cc) >= 4 and cc[:1] in clases_h and (not zf_ or cc[:1] == zf_):
                                     pref[cc[:4]] += 1
                     if pref:
                         return pref.most_common(1)[0][0], etiqueta_valor(vals, ws, pd_, col)
                     enc = etiqueta_valor(vals, ws, pd_, col)
-                    if enc and nombres4:
-                        cod4, sc = max(((k, similitud_cuenta(enc, n)) for k, n in nombres4.items()), key=lambda x: x[1])
+                    n4_ = {k: n for k, n in nombres4.items() if not zf_ or k[:1] == zf_}
+                    if enc and n4_:
+                        cod4, sc = max(((k, similitud_cuenta(enc, n)) for k, n in n4_.items()), key=lambda x: x[1])
                         if sc >= 0.75:
                             return cod4, enc
                     pd_ = padre.get(pd_)
@@ -2374,6 +2408,8 @@ def aprender(esf_path, balance_path, molde_out, reglas_path=None):
                 celdas[r] = {'tipo': 'PENDIENTE', 'etiqueta': et, 'prefijo': pref, 'seccion': enc,
                              'campo': campo_h, 'signo': sg_h.most_common(1)[0][0] if sg_h else None,
                              'cero': era_cero}
+                if zona_.get(r):
+                    celdas[r]['zona'] = zona_[r]
                 enl_ = enlace_de_fila(ws, r, col, p['grupo_cols']) if era_cero else None   # solo si tenía un 0 ESCRITO (vacía = a propósito)
                 if enl_:
                     celdas[r]['enlace'] = enl_
@@ -3047,7 +3083,15 @@ def extender(esf_path, molde_path, balance_path, salida_path):
                     and abs(v) > TOL and not _usado(cod)]
             ya_tenia = set((molde.get('con_valor') or {}).get('mov' if es_eri_h else 'sf', []))
             pares = []
-            for r, c in pend.items():
+            for r, c in list(pend.items()):
+                if c.get('zona') and not es_eri_h and (not c.get('prefijo') or c['prefijo'][:1] != c['zona']) and c.get('seccion'):
+                    # la sección no tenía cuenta cuando se aprendió (ej. 'Anticipos y avances' del activo): se busca
+                    # por el nombre del encabezado entre las cuentas de su zona en el balance de este mes
+                    n4z = [(k, similitud_cuenta(c['seccion'], bal.nombre.get(k, ''))) for k in bal.sf
+                           if len(k) == 4 and k[:1] == c['zona']]
+                    if n4z:
+                        k4, s4 = max(n4z, key=lambda x: x[1])
+                        c = pend[r] = dict(c, prefijo=k4 if s4 >= 0.75 else None)
                 if c.get('seccion_vacia') and c.get('prefijo') and c['prefijo'][:4] in ya_tenia:
                     continue          # sección entera en blanco aunque su cuenta tenía valor: la lleva en otro lado
                 for cod in cand:
